@@ -275,13 +275,7 @@ fn replay_alive(blocks: &[Block], b: usize) -> &'static str {
     match (block.finalized, block.forked, block.repairable) {
         (true, ..) => "yes",
         (false, true, true) => "maybe", /* repair may fill another version's eager blk */
-        (false, false, true) => {
-            if block.turbine == TurbineMode::None && !block.notar && !block.notar_fallback {
-                "maybe"
-            } else {
-                "yes"
-            }
-        }
+        (false, false, true) => "yes",
         (false, _, false) => "maybe", /* the FEC resolver may spill a set turbine sent once */
     }
 }
@@ -617,8 +611,8 @@ fn validate_flh(blocks: &[Block]) {
 
 /// Assign each block's turbine delivery mode (`Full`, `Split`, `Partial`, or `None`).
 ///
-/// - Lineage blocks only use `Partial` or `None` when `repairable` (and `None` only when
-///   finalized or certified, so the validator can discover and repair the block).
+/// - Lineage blocks never omit turbine (`TurbineMode::None` is disallowed), and only use
+///   `Partial` when `repairable`.
 /// - Forks may always use `Partial`, and may omit turbine (`None`) when `repairable` or
 ///   certified with `NOTAR_FALLBACK`.
 /// - `Split` (`TURBINE_PREFIX` + `TURBINE_SUFFIX`) is only used on FLH blocks.
@@ -626,11 +620,7 @@ fn assign_turbine_delivery(blocks: &mut [Block], rng: &mut StdRng) {
     for b in blocks.iter_mut() {
         let is_lineage = b.version == 0;
         let can_partial = if is_lineage { b.repairable } else { true };
-        let can_none = if is_lineage {
-            b.finalized || (b.repairable && (b.notar || b.notar_fallback))
-        } else {
-            b.repairable || b.notar_fallback
-        };
+        let can_none = !is_lineage && (b.repairable || b.notar_fallback);
         b.turbine = if b.optimistic_parent.is_some() {
             if can_none {
                 match rng.random_range(0..6u32) {
@@ -682,17 +672,14 @@ fn validate_turbine_delivery(blocks: &[Block]) {
                 }
             }
             TurbineMode::None => {
-                if b.version == 0 {
-                    assert!(
-                        b.finalized || (b.repairable && (b.notar || b.notar_fallback)),
-                        "lineage block {i}: omitted turbine requires finalized or certified+repairable"
-                    );
-                } else {
-                    assert!(
-                        b.repairable || b.notar_fallback,
-                        "fork {i}: omitted turbine requires repairable or NOTAR_FALLBACK"
-                    );
-                }
+                assert!(
+                    b.version > 0,
+                    "lineage block {i}: omitted turbine is disallowed on lineage blocks"
+                );
+                assert!(
+                    b.repairable || b.notar_fallback,
+                    "fork {i}: omitted turbine requires repairable or NOTAR_FALLBACK"
+                );
             }
         }
     }
@@ -743,6 +730,8 @@ struct Run<'a> {
     slot_max: usize,
     /// Which blocks have had all their turbine shreds taken (`TURBINE`, or both `TURBINE_PREFIX` and `TURBINE_SUFFIX`).
     fulls: Vec<bool>,
+    /// Which blocks have had their turbine delivery emitted (`TURBINE`, `TURBINE_PARTIAL`, or both `TURBINE_PREFIX` and `TURBINE_SUFFIX`).
+    turbine_sent: Vec<bool>,
     /// Which blocks have had `REPAIR` enabled.
     repaired: Vec<bool>,
     prefix_sent: Vec<bool>,
@@ -762,6 +751,7 @@ impl<'a> Run<'a> {
             lineage_len: blocks.iter().filter(|block| block.version == 0).count(),
             slot_max,
             fulls: vec![false; blocks.len()],
+            turbine_sent: vec![false; blocks.len()],
             repaired: vec![false; blocks.len()],
             prefix_sent: vec![false; blocks.len()],
             suffix_sent: vec![false; blocks.len()],
@@ -792,10 +782,12 @@ impl<'a> Run<'a> {
             _ => false,
         };
         match a.kind {
-            FINAL | FINAL_FAST | NOTAR => (0..=b).all(|i| self.fulls[i] || self.blocks[i].repairable),
+            FINAL | FINAL_FAST | NOTAR => {
+                (0..=b).all(|i| self.turbine_sent[i] && (self.fulls[i] || self.blocks[i].repairable))
+            }
             NOTAR_FALLBACK => {
                 if self.blocks[b].version == 0 {
-                    (0..=b).all(|i| self.fulls[i] || self.blocks[i].repairable)
+                    (0..=b).all(|i| self.turbine_sent[i] && (self.fulls[i] || self.blocks[i].repairable))
                 } else {
                     true
                 }
@@ -813,7 +805,10 @@ impl<'a> Run<'a> {
                 FINAL | FINAL_FAST => {
                     self.finalized = self.finalized.max(Some(b));
                 }
-                NOTAR | NOTAR_FALLBACK | TURBINE_PARTIAL => {}
+                NOTAR | NOTAR_FALLBACK => {}
+                TURBINE_PARTIAL => {
+                    self.turbine_sent[b] = true;
+                }
                 REPAIR => {
                     self.repaired[b] = true;
                     may_advance = true;
@@ -822,6 +817,7 @@ impl<'a> Run<'a> {
                     self.prefix_sent[b] = true;
                     if self.suffix_sent[b] {
                         self.fulls[b] = true;
+                        self.turbine_sent[b] = true;
                         may_advance = true;
                     }
                 }
@@ -829,11 +825,13 @@ impl<'a> Run<'a> {
                     self.suffix_sent[b] = true;
                     if self.prefix_sent[b] {
                         self.fulls[b] = true;
+                        self.turbine_sent[b] = true;
                         may_advance = true;
                     }
                 }
                 _ => {
                     self.fulls[b] = true;
+                    self.turbine_sent[b] = true;
                     may_advance = true;
                 }
             }
@@ -859,6 +857,52 @@ impl<'a> Run<'a> {
             }
         }
         assert!(waiting.is_empty(), "every action becomes ready");
+        self.validate_log();
+    }
+
+    /// Verify that every canonical certificate (`FINAL`, `FINAL_FAST`, `NOTAR`, and lineage
+    /// `NOTAR_FALLBACK`) is emitted only after turbine delivery for `0..=b` has been emitted.
+    fn validate_log(&self) {
+        let mut seen_prefix = vec![false; self.blocks.len()];
+        let mut seen_suffix = vec![false; self.blocks.len()];
+        let mut seen_turbine = vec![false; self.blocks.len()];
+        for a in &self.log {
+            let Some(b) = a.block else { continue };
+            match a.kind {
+                TURBINE | TURBINE_PARTIAL => seen_turbine[b] = true,
+                TURBINE_PREFIX => {
+                    seen_prefix[b] = true;
+                    if seen_suffix[b] {
+                        seen_turbine[b] = true;
+                    }
+                }
+                TURBINE_SUFFIX => {
+                    seen_suffix[b] = true;
+                    if seen_prefix[b] {
+                        seen_turbine[b] = true;
+                    }
+                }
+                FINAL | FINAL_FAST | NOTAR => {
+                    assert_eq!(self.blocks[b].version, 0, "block {b}: canonical cert on non-lineage");
+                    for i in 0..=b {
+                        assert!(
+                            seen_turbine[i],
+                            "canonical cert {} on lineage block {b} emitted before turbine for lineage block {i}",
+                            a.kind
+                        );
+                    }
+                }
+                NOTAR_FALLBACK if self.blocks[b].version == 0 => {
+                    for i in 0..=b {
+                        assert!(
+                            seen_turbine[i],
+                            "lineage NOTAR_FALLBACK on block {b} emitted before turbine for lineage block {i}"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Draw block `b` on one line after `prefix`, the last of its siblings if `last`.

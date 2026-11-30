@@ -24,7 +24,7 @@ Simple summary of every rule currently enforced by `targets/examples/rotor_tree.
 
 ## Turbine Delivery (`TURBINE`, `TURBINE_PREFIX`/`TURBINE_SUFFIX`, `TURBINE_PARTIAL`, omitted)
 - Each block uses one turbine mode: full (`TURBINE`), split FLH (`TURBINE_PREFIX` + `TURBINE_SUFFIX`), partial (`TURBINE_PARTIAL`), or omitted (no turbine action).
-- A lineage block can use `TURBINE_PARTIAL` only when it is repairable, and can omit turbine only when it is finalized or both repairable and certified (`NOTAR` or `NOTAR_FALLBACK`).
+- A lineage block never omits turbine, and can use `TURBINE_PARTIAL` only when it is repairable.
 - A fork can always use `TURBINE_PARTIAL`, and can omit turbine only when it is repairable or certified with `NOTAR_FALLBACK`.
 - Non-FLH blocks that can omit turbine choose omitted (`1/4`), `TURBINE_PARTIAL` (`1/4`), or `TURBINE` (`1/2`); those that can only go partial choose `TURBINE_PARTIAL` (`1/4`) or `TURBINE` (`3/4`).
 - FLH blocks choose split (`1/2` when partial/omitted is allowed, `2/3` otherwise), with the remaining probability split across `TURBINE`, `TURBINE_PARTIAL`, and omitted as eligible.
@@ -49,9 +49,9 @@ Simple summary of every rule currently enforced by `targets/examples/rotor_tree.
 - All actions are shuffled and released once they fall within `--slot-max` slots of the deepest finalized block whose lineage prefix has been delivered in full by turbine or made repairable.
 - A split FLH block counts as delivered in full only after both `TURBINE_PREFIX` and `TURBINE_SUFFIX` have been emitted, while `TURBINE_PARTIAL` does not count as full delivery.
 - A fork's turbine action waits for its slot's lineage block's full turbine delivery whenever that lineage block is not repairable.
-- A lineage block's `FINAL`, `FINAL_FAST`, `NOTAR`, or `NOTAR_FALLBACK` waits until that block and every earlier lineage block has been delivered in full by turbine or is repairable.
+- A lineage block's `FINAL`, `FINAL_FAST`, `NOTAR`, or `NOTAR_FALLBACK` waits until that block and every earlier lineage block has emitted its turbine delivery (`TURBINE`, `TURBINE_PARTIAL`, or both `TURBINE_PREFIX` and `TURBINE_SUFFIX`) and is either delivered in full by turbine or repairable.
 - A `SKIPPED` action waits until a `FINAL` or `FINAL_FAST` for a later slot has been emitted.
 
 ## Replay Expectations
-- A block gets `replay: "yes"` only if it is a lineage block with no dead ancestors that is either finalized or un-forked, repairable, and not both uncertified and omitted from turbine.
+- A block gets `replay: "yes"` only if it is a lineage block with no dead ancestors that is either finalized or un-forked and repairable.
 - Every fork, every descendant of a dead block, and every unfinalized lineage block without guaranteed delivery gets `replay: "maybe"`.
