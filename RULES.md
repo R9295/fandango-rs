@@ -20,15 +20,24 @@ Simple summary of every rule currently enforced by `targets/examples/rotor_tree.
 ## Fast Leader Handover (FLH)
 - Only blocks at a leader window start (`slot > 0` and `slot % 4 == 0`) can use FLH.
 - With `1/2` probability, an eligible window-start block picks an `optimistic_parent` from existing blocks satisfying `parent_slot <= opt_slot < slot` and `opt != parent`.
+- Half of FLH blocks include a valid optimistic prefix transaction (`flh_tx: true`) before `UpdateParent`.
 
-## Certificates (`NOTAR`, `NOTAR_FALLBACK`, `FINAL`, `SKIPPED`)
-- Every finalized lineage block gets `FINAL` unless randomly omitted (`1/4` chance for implied finalization), except the last finalized block and any block needed to keep the next slot inside `--slot-max` always get `FINAL`.
+## Turbine Delivery (`TURBINE`, `TURBINE_PREFIX`/`TURBINE_SUFFIX`, `TURBINE_PARTIAL`, omitted)
+- Each block uses one turbine mode: full (`TURBINE`), split FLH (`TURBINE_PREFIX` + `TURBINE_SUFFIX`), partial (`TURBINE_PARTIAL`), or omitted (no turbine action).
+- A lineage block can use `TURBINE_PARTIAL` only when it is repairable, and can omit turbine only when it is finalized or both repairable and certified (`NOTAR` or `NOTAR_FALLBACK`).
+- A fork can always use `TURBINE_PARTIAL`, and can omit turbine only when it is repairable or certified with `NOTAR_FALLBACK`.
+- Non-FLH blocks that can omit turbine choose omitted (`1/4`), `TURBINE_PARTIAL` (`1/4`), or `TURBINE` (`1/2`); those that can only go partial choose `TURBINE_PARTIAL` (`1/4`) or `TURBINE` (`3/4`).
+- FLH blocks choose split (`1/2` when partial/omitted is allowed, `2/3` otherwise), with the remaining probability split across `TURBINE`, `TURBINE_PARTIAL`, and omitted as eligible.
+
+## Certificates (`NOTAR`, `NOTAR_FALLBACK`, `FINAL`, `FINAL_FAST`, `SKIPPED`)
+- Every finalized lineage block is directly finalized unless randomly omitted (`1/4` chance for implied finalization), except the last finalized block and any block needed to keep the next slot inside `--slot-max` are always directly finalized.
+- Half of directly finalized lineage blocks use one-round `FINAL_FAST` (without a separate `NOTAR`), and the other half use slow `NOTAR` + `FINAL`.
 - Every gap slot before a finalized block receives a `SKIPPED` certificate.
-- A directly finalized slot (`FINAL`) has `NOTAR` on its lineage block and zero conflicting `NOTAR_FALLBACK` certificates.
-- An implied-finalized lineage block (finalized without `FINAL`) keeps `NOTAR` half the time and switches to `NOTAR_FALLBACK` the other half.
+- A directly finalized slot (`FINAL` or `FINAL_FAST`) forbids any conflicting `NOTAR_FALLBACK` certificate.
+- An implied-finalized lineage block (finalized without `FINAL` or `FINAL_FAST`) keeps `NOTAR` half the time and switches to `NOTAR_FALLBACK` the other half.
 - An eligible alive open tip gets `NOTAR` (`1/4`), `NOTAR_FALLBACK` (`1/4`), or no certificate (`1/2`).
-- Each eligible non-dead fork in a slot without `FINAL` gets `NOTAR_FALLBACK` with `1/2` probability, capped at 1 conflicting `NOTAR_FALLBACK` alongside a `NOTAR` or 4 total `NOTAR_FALLBACK` blocks without one.
-- A block is only eligible for a certificate if it is not dead, its parent is genesis or certified, and either `slot == parent_slot + 1` or `slot` is a window start (`1` or `slot % 4 == 0`) with every gap slot in between `SKIPPED`.
+- Each eligible non-dead fork in a slot without `FINAL` or `FINAL_FAST` gets `NOTAR_FALLBACK` with `1/2` probability, capped at 1 conflicting `NOTAR_FALLBACK` alongside a `NOTAR` or 4 total `NOTAR_FALLBACK` blocks without one.
+- A block is only eligible for a certificate if it is not dead, its parent is genesis or certified (`NOTAR`, `NOTAR_FALLBACK`, or `FINAL_FAST`), and either `slot == parent_slot + 1` or `slot` is a window start (`1` or `slot % 4 == 0`) with every gap slot in between `SKIPPED`.
 
 ## Repair
 - Every finalized lineage block is repairable (`REPAIR`).
@@ -36,12 +45,13 @@ Simple summary of every rule currently enforced by `targets/examples/rotor_tree.
 - At most one version per slot is repairable, and a fork sharing a slot with a lineage block is never repairable.
 
 ## Action Delivery & Ordering
-- Every block emits `TURBINE`, plus `REPAIR`, `NOTAR`, `NOTAR_FALLBACK`, and `FINAL` according to its flags, and every skipped slot emits `SKIPPED`.
-- All actions are shuffled and released once they fall within `--slot-max` slots of the deepest finalized block whose lineage prefix has been delivered.
-- A fork's `TURBINE` waits for its slot's lineage block's `TURBINE` whenever that lineage block is not repairable.
-- A lineage block's `FINAL`, `NOTAR`, or `NOTAR_FALLBACK` waits until that block and every earlier lineage block has been delivered by `TURBINE` or is repairable.
-- A `SKIPPED` action waits until a `FINAL` for a later slot has been emitted.
+- Each block emits its turbine action(s) (`TURBINE`, `TURBINE_PREFIX` and `TURBINE_SUFFIX`, `TURBINE_PARTIAL`, or none), plus `REPAIR`, `NOTAR`, `NOTAR_FALLBACK`, `FINAL`, and `FINAL_FAST` according to its flags, and every skipped slot emits `SKIPPED`.
+- All actions are shuffled and released once they fall within `--slot-max` slots of the deepest finalized block whose lineage prefix has been delivered in full by turbine or made repairable.
+- A split FLH block counts as delivered in full only after both `TURBINE_PREFIX` and `TURBINE_SUFFIX` have been emitted, while `TURBINE_PARTIAL` does not count as full delivery.
+- A fork's turbine action waits for its slot's lineage block's full turbine delivery whenever that lineage block is not repairable.
+- A lineage block's `FINAL`, `FINAL_FAST`, `NOTAR`, or `NOTAR_FALLBACK` waits until that block and every earlier lineage block has been delivered in full by turbine or is repairable.
+- A `SKIPPED` action waits until a `FINAL` or `FINAL_FAST` for a later slot has been emitted.
 
 ## Replay Expectations
-- A block gets `replay: "yes"` only if it is a lineage block with no dead ancestors that is either finalized or un-forked and repairable.
+- A block gets `replay: "yes"` only if it is a lineage block with no dead ancestors that is either finalized or un-forked, repairable, and not both uncertified and omitted from turbine.
 - Every fork, every descendant of a dead block, and every unfinalized lineage block without guaranteed delivery gets `replay: "maybe"`.

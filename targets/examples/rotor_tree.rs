@@ -170,10 +170,22 @@ const NOTAR_FALLBACK_LINEAGE_ONE_IN: u32 = 2;
 /// certificate, subject to the per-slot Alpenglow bounds above.
 const NOTAR_FALLBACK_FORK_ONE_IN: u32 = 2;
 
+/// One in this many directly finalized lineage blocks uses one-round fast finalization
+/// (`FINAL_FAST`) instead of `NOTAR` + `FINAL`.
+const FINAL_FAST_ONE_IN: u32 = 2;
+
 /// Every shred of a block arrives from turbine.
 const TURBINE: &str = "TURBINE";
-/// A finalization certificate names a block.
+/// Pre-`UpdateParent` shreds of an FLH block arrive from turbine.
+const TURBINE_PREFIX: &str = "TURBINE_PREFIX";
+/// `UpdateParent`-onward shreds of an FLH block arrive from turbine.
+const TURBINE_SUFFIX: &str = "TURBINE_SUFFIX";
+/// An incomplete subset of a block's shreds arrives from turbine.
+const TURBINE_PARTIAL: &str = "TURBINE_PARTIAL";
+/// A slow finalization certificate names a block's slot (paired with `NOTAR`).
 const FINAL: &str = "FINAL";
+/// A fast finalization certificate (80% one-round) names a block by id without a separate `NOTAR`.
+const FINAL_FAST: &str = "FINAL_FAST";
 /// A notarization certificate names a block.
 const NOTAR: &str = "NOTAR";
 /// A notarization-fallback certificate names a block.
@@ -182,6 +194,19 @@ const NOTAR_FALLBACK: &str = "NOTAR_FALLBACK";
 const SKIPPED: &str = "SKIPPED";
 /// The mock starts serving repair for a repairable block.
 const REPAIR: &str = "REPAIR";
+
+/// How a block's shreds are delivered over turbine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurbineMode {
+    /// Every shred arrives in one `TURBINE` action.
+    Full,
+    /// FLH-only: pre-`UpdateParent` and post-`UpdateParent` arrive as `TURBINE_PREFIX` and `TURBINE_SUFFIX`.
+    Split,
+    /// Only an incomplete subset of shreds arrives (`TURBINE_PARTIAL`).
+    Partial,
+    /// Turbine delivery is omitted completely (no `TURBINE*` action).
+    None,
+}
 
 /// A block: the lineage blocks first, block `b` building on block `b - 1` and the first on the
 /// genesis root, then the forks.
@@ -196,8 +221,10 @@ struct Block {
     /// Its slot has forks.
     forked: bool,
     finalized: bool,
-    /// Gets a finalization certificate of its own.
+    /// Gets a slow finalization certificate (`FINAL`) of its own.
     certified: bool,
+    /// Gets a one-round fast finalization certificate (`FINAL_FAST`) instead of `NOTAR` + `FINAL`.
+    final_fast: bool,
     /// Gets a notarization certificate (`NOTAR`).
     notar: bool,
     /// Gets a notarization-fallback certificate (`NOTAR_FALLBACK`).
@@ -208,6 +235,10 @@ struct Block {
     dead: bool,
     /// Optimistic parent this window-start block started on before `UpdateParent`, if any.
     optimistic_parent: Option<usize>,
+    /// Include a valid optimistic prefix transaction before `UpdateParent`.
+    flh_tx: bool,
+    /// How this block is delivered over turbine.
+    turbine: TurbineMode,
 }
 
 /// Block `b`'s label, or the genesis root's for `None`.
@@ -244,7 +275,13 @@ fn replay_alive(blocks: &[Block], b: usize) -> &'static str {
     match (block.finalized, block.forked, block.repairable) {
         (true, ..) => "yes",
         (false, true, true) => "maybe", /* repair may fill another version's eager blk */
-        (false, false, true) => "yes",
+        (false, false, true) => {
+            if block.turbine == TurbineMode::None && !block.notar && !block.notar_fallback {
+                "maybe"
+            } else {
+                "yes"
+            }
+        }
         (false, _, false) => "maybe", /* the FEC resolver may spill a set turbine sent once */
     }
 }
@@ -288,11 +325,14 @@ fn plan(forks: &[usize], slot_max: usize, rng: &mut StdRng, repair_rng: &mut Std
             forked,
             finalized,
             certified,
+            final_fast: false,
             notar: finalized,
             notar_fallback: false,
             repairable,
             dead: false,
             optimistic_parent: None,
+            flh_tx: false,
+            turbine: TurbineMode::Full,
         });
     }
     // Add to `forks` a fork in `slot`, at or before lineage block `b`'s,
@@ -311,11 +351,14 @@ fn plan(forks: &[usize], slot_max: usize, rng: &mut StdRng, repair_rng: &mut Std
             forked: true,
             finalized: false,
             certified: false,
+            final_fast: false,
             notar: false,
             notar_fallback: false,
             repairable,
             dead: false,
             optimistic_parent: None,
+            flh_tx: false,
+            turbine: TurbineMode::Full,
         });
     };
     // In slot order, so a fork can build on any fork before it.
@@ -385,9 +428,16 @@ fn assign_notar_fallbacks(blocks: &mut [Block], rng: &mut StdRng) {
 
     for (_slot, indices) in by_slot {
         let lineage_idx = indices.iter().copied().find(|&i| blocks[i].version == 0);
-        let has_final = lineage_idx.is_some_and(|i| blocks[i].certified);
-        if has_final {
-            // Finalized slot: lineage block must have NOTAR + FINAL; 0 conflicting NOTAR_FALLBACK.
+        if let Some(l) = lineage_idx
+            && blocks[l].certified
+        {
+            // Directly finalized slot: either slow (NOTAR + FINAL) or fast (FINAL_FAST alone);
+            // 0 conflicting NOTAR_FALLBACK in either case.
+            if rng.random_ratio(1, FINAL_FAST_ONE_IN) {
+                blocks[l].certified = false;
+                blocks[l].notar = false;
+                blocks[l].final_fast = true;
+            }
             continue;
         }
 
@@ -458,7 +508,7 @@ fn is_cert_eligible(blocks: &[Block], idx: usize, skipped: &BTreeSet<usize>) -> 
     let parent_slot = match b.parent {
         None => 0,
         Some(p) => {
-            if !(blocks[p].notar || blocks[p].notar_fallback) {
+            if !(blocks[p].notar || blocks[p].notar_fallback || blocks[p].final_fast) {
                 return false;
             }
             blocks[p].slot
@@ -478,11 +528,17 @@ fn validate_alpenglow_cert_bounds(blocks: &[Block], skipped: &BTreeSet<usize>) {
     }
     for (slot, indices) in by_slot {
         let finals = indices.iter().filter(|&&i| blocks[i].certified).count();
+        let final_fasts = indices.iter().filter(|&&i| blocks[i].final_fast).count();
         let notars = indices.iter().filter(|&&i| blocks[i].notar).count();
         let nfs = indices.iter().filter(|&&i| blocks[i].notar_fallback).count();
-        assert!(finals <= 1, "slot {slot}: >1 FINAL");
+        assert!(finals + final_fasts <= 1, "slot {slot}: >1 FINAL/FINAL_FAST");
         assert!(notars <= 1, "slot {slot}: >1 NOTAR");
-        if finals == 1 {
+        if final_fasts == 1 {
+            assert_eq!(finals, 0, "slot {slot}: FINAL_FAST and FINAL are mutually exclusive");
+            assert_eq!(notars, 0, "slot {slot}: FINAL_FAST needs no separate NOTAR");
+            assert_eq!(nfs, 0, "slot {slot}: FINAL_FAST forbids conflicting NOTAR_FALLBACK");
+            assert!(!skipped.contains(&slot), "slot {slot}: FINAL_FAST forbids SKIPPED");
+        } else if finals == 1 {
             assert_eq!(notars, 1, "slot {slot}: FINAL requires NOTAR");
             assert_eq!(nfs, 0, "slot {slot}: FINAL forbids conflicting NOTAR_FALLBACK");
             assert!(!skipped.contains(&slot), "slot {slot}: FINAL forbids SKIPPED");
@@ -491,14 +547,17 @@ fn validate_alpenglow_cert_bounds(blocks: &[Block], skipped: &BTreeSet<usize>) {
         } else {
             assert!(nfs <= MAX_NOTAR_FALLBACK_BLOCKS, "slot {slot}: at most 4 NOTAR_FALLBACK");
         }
-        assert!(notars + nfs <= MAX_NOTAR_FALLBACK_BLOCKS, "slot {slot}: total certified blocks > 4");
+        assert!(final_fasts + notars + nfs <= MAX_NOTAR_FALLBACK_BLOCKS, "slot {slot}: total certified blocks > 4");
         for &i in &indices {
-            assert!(!(blocks[i].notar && blocks[i].notar_fallback), "block {i} has both NOTAR and NOTAR_FALLBACK");
-            if blocks[i].certified || blocks[i].notar || blocks[i].notar_fallback {
+            let kinds = usize::from(blocks[i].final_fast)
+                + usize::from(blocks[i].notar)
+                + usize::from(blocks[i].notar_fallback);
+            assert!(kinds <= 1, "block {i} has conflicting certificate types");
+            if blocks[i].certified || blocks[i].final_fast || blocks[i].notar || blocks[i].notar_fallback {
                 assert!(!blocks[i].dead, "dead block {i} cannot be certified");
                 if let Some(p) = blocks[i].parent {
                     assert!(
-                        blocks[p].notar || blocks[p].notar_fallback,
+                        blocks[p].notar || blocks[p].notar_fallback || blocks[p].final_fast,
                         "certified block {i} has uncertified parent {p}"
                     );
                 }
@@ -524,6 +583,7 @@ fn assign_flh(blocks: &mut [Block], rng: &mut StdRng) {
             .collect();
         if !candidates.is_empty() && rng.random_ratio(1, FLH_ONE_IN) {
             blocks[b].optimistic_parent = Some(candidates[rng.random_range(0..candidates.len())]);
+            blocks[b].flh_tx = rng.random_bool(0.5);
         }
     }
     validate_flh(blocks);
@@ -531,7 +591,10 @@ fn assign_flh(blocks: &mut [Block], rng: &mut StdRng) {
 
 fn validate_flh(blocks: &[Block]) {
     for (i, b) in blocks.iter().enumerate() {
-        let Some(opt) = b.optimistic_parent else { continue };
+        let Some(opt) = b.optimistic_parent else {
+            assert!(!b.flh_tx, "block {i}: flh_tx requires FLH");
+            continue;
+        };
         assert!(
             b.slot > 0 && b.slot.is_multiple_of(LEADER_WINDOW_SLOTS),
             "block {i} (slot {}): FLH is only valid at window start",
@@ -552,15 +615,109 @@ fn validate_flh(blocks: &[Block]) {
     }
 }
 
+/// Assign each block's turbine delivery mode (`Full`, `Split`, `Partial`, or `None`).
+///
+/// - Lineage blocks only use `Partial` or `None` when `repairable` (and `None` only when
+///   finalized or certified, so the validator can discover and repair the block).
+/// - Forks may always use `Partial`, and may omit turbine (`None`) when `repairable` or
+///   certified with `NOTAR_FALLBACK`.
+/// - `Split` (`TURBINE_PREFIX` + `TURBINE_SUFFIX`) is only used on FLH blocks.
+fn assign_turbine_delivery(blocks: &mut [Block], rng: &mut StdRng) {
+    for b in blocks.iter_mut() {
+        let is_lineage = b.version == 0;
+        let can_partial = if is_lineage { b.repairable } else { true };
+        let can_none = if is_lineage {
+            b.finalized || (b.repairable && (b.notar || b.notar_fallback))
+        } else {
+            b.repairable || b.notar_fallback
+        };
+        b.turbine = if b.optimistic_parent.is_some() {
+            if can_none {
+                match rng.random_range(0..6u32) {
+                    0..=2 => TurbineMode::Split,
+                    3 => TurbineMode::Partial,
+                    4 => TurbineMode::None,
+                    _ => TurbineMode::Full,
+                }
+            } else if can_partial {
+                match rng.random_range(0..4u32) {
+                    0..=1 => TurbineMode::Split,
+                    2 => TurbineMode::Partial,
+                    _ => TurbineMode::Full,
+                }
+            } else if rng.random_ratio(2, 3) {
+                TurbineMode::Split
+            } else {
+                TurbineMode::Full
+            }
+        } else if can_none {
+            match rng.random_range(0..4u32) {
+                0 => TurbineMode::None,
+                1 => TurbineMode::Partial,
+                _ => TurbineMode::Full,
+            }
+        } else if can_partial {
+            if rng.random_ratio(1, 4) {
+                TurbineMode::Partial
+            } else {
+                TurbineMode::Full
+            }
+        } else {
+            TurbineMode::Full
+        };
+    }
+    validate_turbine_delivery(blocks);
+}
+
+fn validate_turbine_delivery(blocks: &[Block]) {
+    for (i, b) in blocks.iter().enumerate() {
+        match b.turbine {
+            TurbineMode::Full => {}
+            TurbineMode::Split => {
+                assert!(b.optimistic_parent.is_some(), "block {i}: Split turbine requires FLH");
+            }
+            TurbineMode::Partial => {
+                if b.version == 0 {
+                    assert!(b.repairable, "lineage block {i}: Partial turbine requires repairable");
+                }
+            }
+            TurbineMode::None => {
+                if b.version == 0 {
+                    assert!(
+                        b.finalized || (b.repairable && (b.notar || b.notar_fallback)),
+                        "lineage block {i}: omitted turbine requires finalized or certified+repairable"
+                    );
+                } else {
+                    assert!(
+                        b.repairable || b.notar_fallback,
+                        "fork {i}: omitted turbine requires repairable or NOTAR_FALLBACK"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Every action of the lineage: each block's shreds and certificates, a `REPAIR` for each
 /// repairable block, and a `SKIPPED` for every skipped slot before a finalized block.
 fn actions(blocks: &[Block]) -> Vec<Action> {
     let mut actions = Vec::new();
     for (b, block) in blocks.iter().enumerate() {
         let on = |kind| Action { kind, block: Some(b), slot: block.slot };
-        actions.push(on(TURBINE));
+        match block.turbine {
+            TurbineMode::Full => actions.push(on(TURBINE)),
+            TurbineMode::Split => {
+                actions.push(on(TURBINE_PREFIX));
+                actions.push(on(TURBINE_SUFFIX));
+            }
+            TurbineMode::Partial => actions.push(on(TURBINE_PARTIAL)),
+            TurbineMode::None => {}
+        }
         if block.certified {
             actions.push(on(FINAL));
+        }
+        if block.final_fast {
+            actions.push(on(FINAL_FAST));
         }
         if block.notar {
             actions.push(on(NOTAR));
@@ -584,12 +741,16 @@ struct Run<'a> {
     /// How many lineage blocks there are, the first of `blocks`.
     lineage_len: usize,
     slot_max: usize,
-    /// Which blocks have had their `TURBINE` taken.
+    /// Which blocks have had all their turbine shreds taken (`TURBINE`, or both `TURBINE_PREFIX` and `TURBINE_SUFFIX`).
     fulls: Vec<bool>,
-    /// How many lineage blocks from the first turbine has delivered: those with their
-    /// `TURBINE` taken, up to the first without.
+    /// Which blocks have had `REPAIR` enabled.
+    repaired: Vec<bool>,
+    prefix_sent: Vec<bool>,
+    suffix_sent: Vec<bool>,
+    /// How many lineage blocks from the first have full turbine delivery or repair enabled,
+    /// up to the first without.
     delivered: usize,
-    /// The deepest block whose `FINAL` was taken.
+    /// The deepest block whose `FINAL` or `FINAL_FAST` was taken.
     finalized: Option<usize>,
     log: Vec<Action>,
 }
@@ -601,6 +762,9 @@ impl<'a> Run<'a> {
             lineage_len: blocks.iter().filter(|block| block.version == 0).count(),
             slot_max,
             fulls: vec![false; blocks.len()],
+            repaired: vec![false; blocks.len()],
+            prefix_sent: vec![false; blocks.len()],
+            suffix_sent: vec![false; blocks.len()],
             delivered: 0,
             finalized: None,
             log: Vec::new(),
@@ -628,7 +792,7 @@ impl<'a> Run<'a> {
             _ => false,
         };
         match a.kind {
-            FINAL | NOTAR => (0..=b).all(|i| self.fulls[i] || self.blocks[i].repairable),
+            FINAL | FINAL_FAST | NOTAR => (0..=b).all(|i| self.fulls[i] || self.blocks[i].repairable),
             NOTAR_FALLBACK => {
                 if self.blocks[b].version == 0 {
                     (0..=b).all(|i| self.fulls[i] || self.blocks[i].repairable)
@@ -644,14 +808,40 @@ impl<'a> Run<'a> {
     /// Take `a` now.
     fn take(&mut self, a: Action) {
         if let Some(b) = a.block {
+            let mut may_advance = false;
             match a.kind {
-                FINAL => self.finalized = self.finalized.max(Some(b)),
-                NOTAR | NOTAR_FALLBACK | REPAIR => {}
+                FINAL | FINAL_FAST => {
+                    self.finalized = self.finalized.max(Some(b));
+                }
+                NOTAR | NOTAR_FALLBACK | TURBINE_PARTIAL => {}
+                REPAIR => {
+                    self.repaired[b] = true;
+                    may_advance = true;
+                }
+                TURBINE_PREFIX => {
+                    self.prefix_sent[b] = true;
+                    if self.suffix_sent[b] {
+                        self.fulls[b] = true;
+                        may_advance = true;
+                    }
+                }
+                TURBINE_SUFFIX => {
+                    self.suffix_sent[b] = true;
+                    if self.prefix_sent[b] {
+                        self.fulls[b] = true;
+                        may_advance = true;
+                    }
+                }
                 _ => {
                     self.fulls[b] = true;
-                    while self.delivered < self.lineage_len && self.fulls[self.delivered] {
-                        self.delivered += 1;
-                    }
+                    may_advance = true;
+                }
+            }
+            if may_advance {
+                while self.delivered < self.lineage_len
+                    && (self.fulls[self.delivered] || self.repaired[self.delivered])
+                {
+                    self.delivered += 1;
                 }
             }
         }
@@ -671,19 +861,30 @@ impl<'a> Run<'a> {
         assert!(waiting.is_empty(), "every action becomes ready");
     }
 
-    /// Whether turbine delivered block `b`: its `TURBINE` was taken.
-    fn turbine(&self, b: usize) -> bool {
-        self.log.iter().any(|a| a.block == Some(b) && a.kind == TURBINE)
-    }
-
     /// Draw block `b` on one line after `prefix`, the last of its siblings if `last`.
     fn line(&self, out: &mut String, prefix: &str, b: usize, last: bool, under_skip: bool) {
         let _ = write!(out, "{prefix}{}{}", if last { "└── " } else { "├── " }, label(self.blocks, Some(b)));
-        if self.turbine(b) {
-            let _ = write!(out, "  {TURBINE}");
+        match self.blocks[b].turbine {
+            TurbineMode::Full => {
+                let _ = write!(out, "  {TURBINE}");
+            }
+            TurbineMode::Split => {
+                let _ = write!(out, "  {TURBINE}(SPLIT)");
+            }
+            TurbineMode::Partial => {
+                let _ = write!(out, "  {TURBINE}(PARTIAL)");
+            }
+            TurbineMode::None => {}
         }
         if let Some(opt) = self.blocks[b].optimistic_parent {
-            let _ = write!(out, "  FLH(opt={})", label(self.blocks, Some(opt)));
+            if self.blocks[b].flh_tx {
+                let _ = write!(out, "  FLH(opt={}, tx)", label(self.blocks, Some(opt)));
+            } else {
+                let _ = write!(out, "  FLH(opt={})", label(self.blocks, Some(opt)));
+            }
+        }
+        if self.blocks[b].final_fast {
+            out.push_str("  FF");
         }
         if self.blocks[b].notar_fallback {
             out.push_str("  NF");
@@ -768,6 +969,9 @@ fn blocks_json(blocks: &[Block]) -> Vec<String> {
             if let Some(opt) = block.optimistic_parent {
                 let _ = write!(out, ", \"optimistic_parent\": \"{}\"", label(blocks, Some(opt)));
             }
+            if block.flh_tx {
+                out.push_str(", \"flh_tx\": true");
+            }
             out.push('}');
             out
         })
@@ -795,6 +999,7 @@ fn main() -> Result<(), Error> {
     let mut dead_rng = stream(args.seed, 0x6465_6164_0000_0000);
     let mut flh_rng = stream(args.seed, 0x666c_6800_0000_0000);
     let mut nf_rng = stream(args.seed, 0x6e6f_7461_7266_6200);
+    let mut turbine_rng = stream(args.seed, 0x7475_7262_696e_6500);
     let mut shuffle_rng = stream(args.seed, 0x7368_7566_666c_6500);
     let mut generators = tuple_list!(DepthLimiter::new(STRUCTURE.inner(), args.depth));
 
@@ -825,6 +1030,7 @@ fn main() -> Result<(), Error> {
         }
         assign_flh(&mut blocks, &mut flh_rng);
         assign_notar_fallbacks(&mut blocks, &mut nf_rng);
+        assign_turbine_delivery(&mut blocks, &mut turbine_rng);
         let mut actions = actions(&blocks);
         actions.shuffle(&mut shuffle_rng);
         let mut run = Run::new(&blocks, args.slot_max);
